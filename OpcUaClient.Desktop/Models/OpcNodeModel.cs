@@ -11,7 +11,8 @@ public sealed class OpcNodeModel
         QualifiedName browseName,
         LocalizedText displayName,
         NodeClass nodeClass,
-        bool mayHaveChildren)
+        bool mayHaveChildren,
+        string stationName = "")
     {
         NodeId = nodeId;
         ExpandedNodeId = expandedNodeId;
@@ -19,6 +20,7 @@ public sealed class OpcNodeModel
         DisplayName = displayName;
         NodeClass = nodeClass;
         MayHaveChildren = mayHaveChildren;
+        StationName = stationName;
 
         if (mayHaveChildren)
         {
@@ -45,6 +47,8 @@ public sealed class OpcNodeModel
     public NodeClass NodeClass { get; }
 
     public bool MayHaveChildren { get; }
+
+    public string StationName { get; }
 
     public bool ChildrenLoaded { get; set; }
 

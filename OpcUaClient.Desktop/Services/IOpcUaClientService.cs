@@ -17,6 +17,10 @@ public interface IOpcUaClientService : IAsyncDisposable
 
     Task<IReadOnlyList<OpcNodeModel>> BrowseChildrenAsync(OpcNodeModel parent, CancellationToken cancellationToken = default);
 
+    Task<IReadOnlyList<OpcNodeModel>> BrowseAllVariableNodesAsync(CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<OpcNodeModel>> BrowseStationVariableNodesAsync(CancellationToken cancellationToken = default);
+
     Task<OpcNodeDetails> ReadNodeDetailsAsync(OpcNodeModel node, CancellationToken cancellationToken = default);
 
     Task<OpcNodeDetails> ReadNodeDetailsAsync(NodeId nodeId, CancellationToken cancellationToken = default);

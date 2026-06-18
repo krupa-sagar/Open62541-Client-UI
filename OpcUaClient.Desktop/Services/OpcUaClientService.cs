@@ -7,6 +7,9 @@ namespace OpcUaClient.Desktop.Services;
 
 public sealed class OpcUaClientService : IOpcUaClientService
 {
+    private const int MaxFlatBrowseNodes = 10000;
+    private static readonly string[] StationFolders = ["AEC", "DIA", "LAG"];
+
     private readonly Dictionary<string, MonitoredItem> _monitoredItems = new();
     private ApplicationConfiguration? _configuration;
     private Session? _session;
@@ -95,9 +98,82 @@ public sealed class OpcUaClientService : IOpcUaClientService
             return references
                 .Cast<ReferenceDescription>()
                 .Where(r => r.NodeId is not null && !r.NodeId.IsNull)
-                .Select(CreateNode)
+                .Select(reference => CreateNode(reference))
                 .OrderBy(n => n.NodeClass == NodeClass.Variable ? 1 : n.NodeClass == NodeClass.Method ? 2 : 0)
                 .ThenBy(n => n.DisplayName.Text)
+                .ToList();
+        }, cancellationToken);
+    }
+
+    public Task<IReadOnlyList<OpcNodeModel>> BrowseAllVariableNodesAsync(CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisconnected();
+
+        return Task.Run<IReadOnlyList<OpcNodeModel>>(() =>
+        {
+            var variables = new List<OpcNodeModel>();
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+            var pending = new Stack<OpcNodeModel>();
+            pending.Push(CreateKnownNode(ObjectIds.ObjectsFolder, "Objects", "Objects", NodeClass.Object));
+
+            while (pending.Count > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var parent = pending.Pop();
+                var key = parent.NodeId.ToString();
+                if (!visited.Add(key))
+                {
+                    continue;
+                }
+
+                foreach (var child in BrowseDirectChildren(parent))
+                {
+                    if (visited.Count + pending.Count + variables.Count > MaxFlatBrowseNodes)
+                    {
+                        throw new InvalidOperationException($"Browse stopped after {MaxFlatBrowseNodes:N0} nodes. Add filters or narrow the server namespace.");
+                    }
+
+                    if (child.NodeClass == NodeClass.Variable)
+                    {
+                        variables.Add(child);
+                    }
+
+                    if (child.MayHaveChildren)
+                    {
+                        pending.Push(child);
+                    }
+                }
+            }
+
+            return variables
+                .OrderBy(n => n.DisplayName.Text)
+                .ThenBy(n => n.NodeId.ToString())
+                .ToList();
+        }, cancellationToken);
+    }
+
+    public Task<IReadOnlyList<OpcNodeModel>> BrowseStationVariableNodesAsync(CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisconnected();
+
+        return Task.Run<IReadOnlyList<OpcNodeModel>>(() =>
+        {
+            var variables = new List<OpcNodeModel>();
+            var objectsFolder = CreateKnownNode(ObjectIds.ObjectsFolder, "Objects", "Objects", NodeClass.Object);
+            var stationRoots = BrowseDirectChildren(objectsFolder)
+                .Where(n => StationFolders.Contains(GetNodeName(n), StringComparer.OrdinalIgnoreCase))
+                .ToList();
+
+            foreach (var stationRoot in stationRoots)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                BrowseStationVariables(stationRoot, GetNodeName(stationRoot), variables, cancellationToken);
+            }
+
+            return variables
+                .OrderBy(n => n.StationName)
+                .ThenBy(n => n.DisplayName.Text)
+                .ThenBy(n => n.NodeId.ToString())
                 .ToList();
         }, cancellationToken);
     }
@@ -311,7 +387,7 @@ public sealed class OpcUaClientService : IOpcUaClientService
     private static OpcNodeModel CreateKnownNode(NodeId nodeId, string browseName, string displayName, NodeClass nodeClass) =>
         new(nodeId, nodeId, new QualifiedName(browseName), displayName, nodeClass, true);
 
-    private OpcNodeModel CreateNode(ReferenceDescription reference)
+    private OpcNodeModel CreateNode(ReferenceDescription reference, string stationName = "")
     {
         var nodeId = ExpandedNodeId.ToNodeId(reference.NodeId, _session!.NamespaceUris);
         return new OpcNodeModel(
@@ -320,8 +396,90 @@ public sealed class OpcUaClientService : IOpcUaClientService
             reference.BrowseName,
             reference.DisplayName,
             reference.NodeClass,
-            reference.NodeClass is NodeClass.Object or NodeClass.Variable);
+            reference.NodeClass is NodeClass.Object or NodeClass.Variable,
+            stationName);
     }
+
+    private IReadOnlyList<OpcNodeModel> BrowseDirectChildren(OpcNodeModel parent)
+    {
+        var session = _session!;
+        var browser = new Browser(session)
+        {
+            BrowseDirection = BrowseDirection.Forward,
+            ReferenceTypeId = ReferenceTypeIds.HierarchicalReferences,
+            IncludeSubtypes = true,
+            NodeClassMask = (int)(NodeClass.Object | NodeClass.Variable),
+            ResultMask = (uint)BrowseResultMask.All
+        };
+
+        return browser.Browse(parent.NodeId)
+            .Cast<ReferenceDescription>()
+            .Where(r => r.NodeId is not null && !r.NodeId.IsNull)
+            .Select(reference => CreateNode(reference))
+            .ToList();
+    }
+
+    private void BrowseStationVariables(
+        OpcNodeModel stationRoot,
+        string stationName,
+        ICollection<OpcNodeModel> variables,
+        CancellationToken cancellationToken)
+    {
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var pending = new Stack<OpcNodeModel>();
+        pending.Push(stationRoot);
+
+        while (pending.Count > 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var parent = pending.Pop();
+            var key = parent.NodeId.ToString();
+            if (!visited.Add(key))
+            {
+                continue;
+            }
+
+            foreach (var child in BrowseDirectChildren(parent, stationName))
+            {
+                if (visited.Count + pending.Count + variables.Count > MaxFlatBrowseNodes)
+                {
+                    throw new InvalidOperationException($"Browse stopped after {MaxFlatBrowseNodes:N0} station nodes. Narrow the station folders or increase the limit.");
+                }
+
+                if (child.NodeClass == NodeClass.Variable)
+                {
+                    variables.Add(child);
+                }
+
+                if (child.MayHaveChildren)
+                {
+                    pending.Push(child);
+                }
+            }
+        }
+    }
+
+    private IReadOnlyList<OpcNodeModel> BrowseDirectChildren(OpcNodeModel parent, string stationName)
+    {
+        var session = _session!;
+        var browser = new Browser(session)
+        {
+            BrowseDirection = BrowseDirection.Forward,
+            ReferenceTypeId = ReferenceTypeIds.HierarchicalReferences,
+            IncludeSubtypes = true,
+            NodeClassMask = (int)(NodeClass.Object | NodeClass.Variable),
+            ResultMask = (uint)BrowseResultMask.All
+        };
+
+        return browser.Browse(parent.NodeId)
+            .Cast<ReferenceDescription>()
+            .Where(r => r.NodeId is not null && !r.NodeId.IsNull)
+            .Select(r => CreateNode(r, stationName))
+            .ToList();
+    }
+
+    private static string GetNodeName(OpcNodeModel node) =>
+        node.DisplayName.Text ?? node.BrowseName.Name ?? node.NodeId.ToString();
 
     private static Dictionary<uint, DataValue> ReadAttributes(Session session, NodeId nodeId)
     {
